@@ -1,0 +1,2183 @@
+diff --git a/apps/darner/src/run.rs b/apps/darner/src/run.rs
+index 264136c436622c29c65d74b222224479ef3f2ca0..6bf329d7f50068b3649eafa87ec544cc0712fefa 100644
+--- a/apps/darner/src/run.rs
++++ b/apps/darner/src/run.rs
+@@ -10,6 +10,10 @@ mod native_1440p;
+ #[path = "heap_budget.rs"]
+ mod heap_budget;
+ 
++#[cfg(windows)]
++#[path = "character_trace.rs"]
++mod character_trace;
++
+ /// The image folder `images` with `suffix` added to its name, made if it is
+ /// missing: an image patched further goes beside the others.
+ fn image_folder_with(images: &Path, suffix: &str) -> Result<std::path::PathBuf> {
+@@ -1104,6 +1108,10 @@ pub fn run(
+     darner_hle::runtime::use_console_timers();
+     // SAFETY: the title image is mapped and bound, and no title thread runs yet.
+     unsafe { darner_hle::mousehook::install(image.base()) };
++    // SAFETY: the diagnostic verifies the build and each call site before patching.
++    if let Err(error) = unsafe { character_trace::install(image.base(), image.info().size_of_image as usize, hash.as_str()) } {
++        eprintln!("CPed trace unavailable: {error:#}");
++    }
+     #[cfg(feature = "diagnostics")]
+     diagnostics(&image, &cfg);
+     // In every build, so a release run can be timed on the game clock.
+diff --git a/crates/darner-hle/src/modules/dstorage.rs b/crates/darner-hle/src/modules/dstorage.rs
+index 011f9bf616d5d53474609dd0e20c8d26462fae92..079299a7d198156d164f830c4fb21db553e45c19 100644
+--- a/crates/darner-hle/src/modules/dstorage.rs
++++ b/crates/darner-hle/src/modules/dstorage.rs
+@@ -2473,6 +2473,35 @@ fn damaged_file(path: &str, offset: u64) {
+     );
+ }
+ 
++fn probe_story_setup(request: &Request, xml: &mut [u8]) {
++    if request.offset != 0x4a96_eb4f0
++        || request.source_size != 630
++        || xml.len() != 2267
++        || !source_path(request).eq_ignore_ascii_case(r"G:\pack\story000\story000.rpf")
++    {
++        return;
++    }
++    let probe = std::env::var("DARNER_CPED_WORLD_BOOT_PROBE");
++    if !matches!(probe.as_deref(), Ok("OmitScriptData" | "ScriptlessFinish" | "ScriptlessRender" | "ScriptlessWorld")) {
++        return;
++    }
++    let item = b"<Item>story000_scriptdata</Item>";
++    let group = b"<NameHash>GROUP_GAMEMODE_STORY000</NameHash>";
++    let Some(begin) = xml.windows(group.len()).position(|window| window == group) else {
++        return;
++    };
++    let group_end = b"</ContentChangeSets>";
++    let Some(end) = xml[begin..].windows(group_end.len()).position(|window| window == group_end) else {
++        return;
++    };
++    let entries = &mut xml[begin..begin + end];
++    let Some(index) = entries.windows(item.len()).position(|window| window == item) else {
++        return;
++    };
++    entries[index..index + item.len()].fill(b' ');
++    tracing::warn!(?probe, offset = request.offset, "world probe changed the in-memory Story000 setup");
++}
++
+ /// Reads, inflates and/or unpacks, and writes one request.
+ /// `landed` is called once the source of a decoded read is read.
+ fn execute(request: &Request, landed: impl FnOnce()) -> Result<(), HRESULT> {
+@@ -2560,7 +2589,11 @@ fn execute(request: &Request, landed: impl FnOnce()) -> Result<(), HRESULT> {
+             }
+             Ok(out.len())
+         }
+-        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
++        None => {
++            let written = inflate(&source, out).map_err(|hr| fail(hr, "zlib"))?;
++            probe_story_setup(request, &mut out[..written]);
++            Ok(written)
++        }
+     })?;
+     // Only a request whose decode and destination both went through.
+     if let (Some(wanted), Some(kept)) = (wanted, kept) {
+diff --git a/crates/darner-hle/src/modules/lifecycle.rs b/crates/darner-hle/src/modules/lifecycle.rs
+index f0a0f30f220753f8c30f2faa73a22db07202362b..5c4fa6d88d63166854212cfaa652601830462f46 100644
+--- a/crates/darner-hle/src/modules/lifecycle.rs
++++ b/crates/darner-hle/src/modules/lifecycle.rs
+@@ -627,6 +627,58 @@ pub extern "system" fn CreateWindowExA(
+ fn offscreen() -> bool {
+     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+     *ON.get_or_init(|| std::env::var_os("DARNER_WINDOW_OFFSCREEN").is_some_and(|v| v == "1"))
++        && !CHECKPOINT_SHOWN.load(Ordering::Acquire)
++}
++
++const SHOW_CHECKPOINT: u32 = wm::WM_APP + 0x691;
++static CHECKPOINT_WINDOW: AtomicUsize = AtomicUsize::new(0);
++static CHECKPOINT_REQUESTED: AtomicBool = AtomicBool::new(false);
++static CHECKPOINT_SHOWN: AtomicBool = AtomicBool::new(false);
++
++pub fn show_checkpoint_window() -> bool {
++    let window = CHECKPOINT_WINDOW.load(Ordering::Acquire) as HWND;
++    if !window.is_null() && !CHECKPOINT_REQUESTED.swap(true, Ordering::AcqRel) {
++        // SAFETY: the title window was recorded by its creation hook. PostMessage tolerates closure.
++        if unsafe { wm::PostMessageW(window, SHOW_CHECKPOINT, 0, 0) } == 0 {
++            CHECKPOINT_REQUESTED.store(false, Ordering::Release);
++        }
++    }
++    CHECKPOINT_SHOWN.load(Ordering::Acquire)
++}
++
++fn reveal_checkpoint(hwnd: HWND) {
++    let mut rect = RECT::default();
++    // SAFETY: this runs on the owner of the title window, within its procedure.
++    unsafe {
++        if wm::GetWindowRect(hwnd, &mut rect) == 0 {
++            CHECKPOINT_REQUESTED.store(false, Ordering::Release);
++            return;
++        }
++        let style = wm::GetWindowLongPtrW(hwnd, wm::GWL_EXSTYLE);
++        let (x, y, width, height) = fit(
++            std::ptr::null_mut(),
++            0,
++            0,
++            rect.right - rect.left,
++            rect.bottom - rect.top,
++        );
++        CHECKPOINT_SHOWN.store(true, Ordering::Release);
++        wm::SetWindowLongPtrW(
++            hwnd,
++            wm::GWL_EXSTYLE,
++            style & !(wm::WS_EX_TOOLWINDOW | wm::WS_EX_NOACTIVATE) as isize,
++        );
++        wm::SetWindowPos(
++            hwnd,
++            std::ptr::null_mut(),
++            x,
++            y,
++            width,
++            height,
++            wm::SWP_NOZORDER | wm::SWP_NOACTIVATE | wm::SWP_FRAMECHANGED,
++        );
++        tracing::info!(x, y, "checkpoint window presented");
++    }
+ }
+ 
+ /// Where [`offscreen`] puts a window.
+@@ -810,6 +862,12 @@ fn hook(hwnd: HWND, orig_w: i32, orig_h: i32) {
+     // stored before ours can run.
+     unsafe {
+         let on_screen_top_level = wm::GetParent(hwnd).is_null() && !offscreen();
++        if offscreen()
++            && wm::GetParent(hwnd).is_null()
++            && std::env::var_os("DARNER_CPED_CHECKPOINT").is_some()
++        {
++            CHECKPOINT_WINDOW.store(hwnd as usize, Ordering::Release);
++        }
+         if on_screen_top_level {
+             fit_client_area(hwnd, orig_w, orig_h, window_limit());
+         }
+@@ -1135,6 +1193,15 @@ extern "system" fn window_proc(
+     }
+     // `DARNER_WINDOW_OFFSCREEN`: a move of a top-level window stays off the
+     // screen, and nothing activates it.
++    if message == SHOW_CHECKPOINT
++        && CHECKPOINT_WINDOW.load(Ordering::Acquire) == hwnd as usize
++        && CHECKPOINT_REQUESTED.load(Ordering::Acquire)
++    {
++        if !CHECKPOINT_SHOWN.load(Ordering::Relaxed) {
++            reveal_checkpoint(hwnd);
++        }
++        return 0;
++    }
+     if message == wm::WM_WINDOWPOSCHANGING
+         && lparam != 0
+         && offscreen()
+diff --git a/crates/darner-loader/src/callhook.rs b/crates/darner-loader/src/callhook.rs
+index 5d27b24dd2771958d9f506726145419d7eee63f9..5eb24a4805592b7301d46c6b605226f3b05489bd 100644
+--- a/crates/darner-loader/src/callhook.rs
++++ b/crates/darner-loader/src/callhook.rs
+@@ -152,6 +152,25 @@ pub unsafe fn redirect_call(site: usize, target: usize, before: Before) -> Resul
+     unsafe { write_code(site, &call) }
+ }
+ 
++/// Replaces a verified direct call, preserving its return address and calling convention.
++///
++/// # Safety
++/// `site` is mapped code that no thread runs yet. `replacement` has the ABI of `target`.
++pub unsafe fn replace_call(site: usize, target: usize, replacement: usize) -> Result<()> {
++    // SAFETY: the caller's mapped code.
++    let found = unsafe { std::slice::from_raw_parts(site as *const u8, 5) };
++    if !is_call_to(found, site, target) {
++        bail!("bytes at {site:#x} are {found:02x?}, not a call to {target:#x}");
++    }
++    let mut code = vec![0xff, 0x25, 0, 0, 0, 0];
++    code.extend_from_slice(&(replacement as u64).to_le_bytes());
++    let thunk = place(site, &code)?;
++    let mut call = vec![0xe8];
++    call.extend_from_slice(&rel32(site + 5, thunk)?);
++    // SAFETY: the call was verified above and the title has not started.
++    unsafe { write_code(site, &call) }
++}
++
+ /// Turns the function entry at `entry`, whose first bytes must be
+ /// `prologue` (whole instructions, position independent, at least 5
+ /// bytes), into a jump to a thunk that runs `before`, then the prologue,
+diff --git a/crates/darner-loader/src/profile.rs b/crates/darner-loader/src/profile.rs
+index 96b3c6835fece71175021985e630419880665d2c..bbbf7ae0b5b0a919f159766083dca5e6fead788c 100644
+--- a/crates/darner-loader/src/profile.rs
++++ b/crates/darner-loader/src/profile.rs
+@@ -4,6 +4,7 @@
+ //! to `<file>` at the end (several of them, one after another, with `;`
+ //! between). A thread that waits is sampled like one that
+ //! runs: its top frame says which (`ntdll`'s system calls).
++//! `DARNER_PROFILE_THREAD` gives a named thread priority in each sample.
+ //!
+ //! The file: `thread <id> <start> <cpu ms> <samples> <name>`, then
+ //! `stack <thread> <phase> <count> <frame>;<frame>;...` (innermost first, as
+@@ -68,15 +69,21 @@ pub fn profile_on_schedule(phase: fn() -> u32) {
+         return;
+     };
+     let start = Instant::now();
++    let preferred = std::env::var("DARNER_PROFILE_THREAD").ok().filter(|name| !name.is_empty());
+     let all: Vec<_> = list.split(';').filter_map(asked).collect();
+     std::thread::spawn(move || {
+         for one in all {
+-            profile(one, start, phase);
++            profile(one, start, phase, preferred.as_deref());
+         }
+     });
+ }
+ 
+-fn profile((from, to, every, file): (Duration, Duration, Duration, String), start: Instant, phase: fn() -> u32) {
++fn profile(
++    (from, to, every, file): (Duration, Duration, Duration, String),
++    start: Instant,
++    phase: fn() -> u32,
++    preferred: Option<&str>,
++) {
+     std::thread::sleep(from.saturating_sub(start.elapsed()));
+     eprintln!("Darner: the profile begins");
+     let mut threads: HashMap<u32, Thread> = HashMap::new();
+@@ -89,7 +96,7 @@ fn profile((from, to, every, file): (Duration, Duration, Duration, String), star
+         let round = Instant::now();
+         if round >= choose_at {
+             choose_at = round + CHOOSE;
+-            choose(&mut threads, &mut chosen);
++            choose(&mut threads, &mut chosen, preferred);
+         }
+         let phase = phase();
+         *phases.entry(phase).or_default() += 1;
+@@ -105,7 +112,7 @@ fn profile((from, to, every, file): (Duration, Duration, Duration, String), star
+         rounds += 1;
+         std::thread::sleep(every.saturating_sub(round.elapsed()));
+     }
+-    choose(&mut threads, &mut chosen);
++    choose(&mut threads, &mut chosen, preferred);
+     if let Err(e) = write(&file, &threads, &counts, &phases, rounds) {
+         eprintln!("Darner: the profile was not written: {e}");
+     } else {
+@@ -114,7 +121,7 @@ fn profile((from, to, every, file): (Duration, Duration, Duration, String), star
+ }
+ 
+ /// Opens the threads that are new, and chooses the ones to sample.
+-fn choose(threads: &mut HashMap<u32, Thread>, chosen: &mut Vec<u32>) {
++fn choose(threads: &mut HashMap<u32, Thread>, chosen: &mut Vec<u32>, preferred: Option<&str>) {
+     for id in other_threads() {
+         threads.entry(id).or_insert_with(|| {
+             // SAFETY: opens a thread of our own process; kept open for the
+@@ -133,14 +140,14 @@ fn choose(threads: &mut HashMap<u32, Thread>, chosen: &mut Vec<u32>) {
+             }
+         });
+     }
+-    let mut ran: Vec<(u64, u32)> = Vec::new();
++    let mut ran = Vec::new();
+     for (&id, t) in threads.iter_mut().filter(|(_, t)| !t.handle.is_null()) {
+         t.now = cpu(t.handle);
+-        ran.push((t.now - t.last, id));
++        ran.push((preferred == Some(t.name.as_str()), t.now - t.last, id));
+         t.last = t.now;
+     }
+     ran.sort_unstable_by(|a, b| b.cmp(a));
+-    *chosen = ran.into_iter().take(BUSIEST).map(|(_, id)| id).collect();
++    *chosen = ran.into_iter().take(BUSIEST).map(|(_, _, id)| id).collect();
+ }
+ 
+ fn write(
+diff --git a/apps/darner/src/character_trace.rs b/apps/darner/src/character_trace.rs
+new file mode 100644
+--- /dev/null
++++ b/apps/darner/src/character_trace.rs
+@@ -0,0 +1,789 @@
++//! Optional local trace of the retail title's population calls. The callbacks
++//! copy arguments into a bounded queue. File work runs on a separate thread.
++
++use std::fs::OpenOptions;
++use std::io::{BufWriter, Write};
++use std::sync::{Mutex, OnceLock};
++use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
++use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
++use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
++
++use anyhow::{Context, Result, ensure};
++use darner_loader::callhook::{self, Before, Regs};
++use windows_sys::Win32::System::Threading::GetCurrentThreadId;
++
++#[path = "replica_probe.rs"]
++mod replica_probe;
++
++const BUILD: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
++const SITES: [(usize, usize, Before); 9] = [
++    (0x00dc_4035, 0x024a_5cf0, create_request),
++    (0x024a_5e9e, 0x01fa_e9d0, initialize_ped),
++    (0x024a_5eb2, 0x03f3_09e0, register_ped),
++    (0x0282_e23c, 0x00e6_d470, release_request),
++    (0x0282_e2f0, 0x0018_9080, free_notification),
++    (0x00d2_ea74, 0x00e6_d470, population_release),
++    (0x00d2_eb0f, 0x0018_9080, population_free),
++    (0x0104_bf8c, 0x03f3_0c20, world_insert),
++    (0x0081_26d9, 0x021c_2e60, scene_tick),
++];
++const MOTION_SITE: (usize, usize, Before) = (0x014e_7fc4, 0x014e_8550, motion_load);
++const APPEARANCE_ENTRY: usize = 0x0509_c0f0;
++const APPEARANCE_PROLOGUE: (usize, u64) = (6, 0xfe94e7447ef08d04);
++const PSIN_ENTRY: usize = 0x009d_f920;
++const PSIN_PROLOGUE: (usize, u64) = (5, 0x46f5a6ae9142c3da);
++const WORLD_MODE_ENTRY: usize = 0x02af_c890;
++const WORLD_MODE_PROLOGUE: (usize, u64) = (5, 0x46f5a0ae9142b9a8);
++const WORLD_CONTENT_ENTRY: usize = 0x0293_1860;
++const WORLD_CONTENT_PROLOGUE: (usize, u64) = (6, 0xfe94e7447ef08d04);
++const WORLD_CONTENT_CALLS: [usize; 3] = [0x0293_1ce7, 0x0293_1d4f, 0x04c1_c2ef];
++const CONTENT_ITEM_ENTRY: usize = 0x0275_4e30;
++const CONTENT_ITEM_PROLOGUE: (usize, u64) = (6, 0xfe94e8447ef08eb7);
++const CINEMATIC_ENTRY: usize = 0x0234_8ed0;
++const CINEMATIC_PROLOGUE: (usize, u64) = (7, 0xe38b89e43fe70f62);
++const WORLD_SCENE_SITES: [(usize, usize, Before); 2] = [
++    (0x0081_2691, 0x00a1_c290, world_scene_event),
++    (0x0081_26b8, 0x00a1_c290, world_scene_event),
++];
++const WORLD_REQUEST_SITE: (usize, usize, Before) = (0x01b6_b734, 0x02af_d3e0, world_build_request);
++const PRESENTATION_SITES: [(usize, usize, Before); 13] = [
++    (0x021b_7716, 0x01d7_7d90, frontend_method),
++    (0x021b_7782, 0x01d7_7d90, frontend_method),
++    (0x021b_782b, 0x01d7_7d90, frontend_method),
++    (0x0223_7da3, 0x01d7_7d90, frontend_method),
++    (0x01da_c6d7, 0x01d7_7d90, frontend_method),
++    (0x01da_c72b, 0x01d7_7d90, frontend_method),
++    (0x021b_72b8, 0x021b_7680, presentation_callback),
++    (0x021b_753b, 0x021b_7680, presentation_callback),
++    (0x021b_7647, 0x021b_7680, presentation_callback),
++    (0x021b_7654, 0x021b_77c0, presentation_callback),
++    (0x006a_e5be, 0x01d5_d040, presentation_callback),
++    (0x0275_4dfb, 0x01d5_d040, presentation_callback),
++    (0x05b2_ac23, 0x01d5_d040, presentation_callback),
++];
++const BOOT_SITES: [(usize, usize, Before); 2] = [
++    (0x01e1_96fc, 0x0056_eb10, level_manifest),
++    (0x028b_d59b, 0x014e_7eb0, load_game_object),
++];
++const LIMIT: usize = 25_000;
++static TRACE: OnceLock<Trace> = OnceLock::new();
++static DROPPED: AtomicUsize = AtomicUsize::new(0);
++static BOOT_TRACE: OnceLock<BootTrace> = OnceLock::new();
++static WORLD_BOOT_PROBE: OnceLock<WorldBootProbe> = OnceLock::new();
++static WORLD_SCENE_EVENTS: AtomicUsize = AtomicUsize::new(0);
++static WORLD_LOADING_FLAGS: AtomicU32 = AtomicU32::new(u32::MAX);
++static SCRIPTLESS_FINISH_REPORTED: AtomicBool = AtomicBool::new(false);
++static SCRIPTLESS_RENDER_REQUESTED: AtomicBool = AtomicBool::new(false);
++static SCRIPTLESS_DEFAULT_RETAINED: AtomicBool = AtomicBool::new(false);
++static SCRIPTLESS_FADE_REQUESTED: AtomicBool = AtomicBool::new(false);
++static FREE_WORLD_READY: AtomicBool = AtomicBool::new(false);
++
++pub(super) const FREE_WORLD_ORIGIN: [f32; 3] = [-1782.70, -1913.00, 5.03];
++
++pub(super) fn free_world_ready() -> bool {
++    FREE_WORLD_READY.load(Ordering::Acquire)
++}
++static SCRIPTLESS_QUERY_SECOND: AtomicU32 = AtomicU32::new(u32::MAX);
++static CINEMATICS_SEEN: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
++static CONTENT_ITEMS_SEEN: Mutex<Vec<(u32, u32, u32)>> = Mutex::new(Vec::new());
++
++enum WorldBootProbe {
++    OmitStory,
++    ResumeFlag,
++    SavedStyle,
++    ScriptlessRender,
++    ScriptlessWorld,
++}
++
++struct BootTrace {
++    base: usize,
++    scene: AtomicBool,
++    scene_at: OnceLock<Instant>,
++    local_ped: AtomicBool,
++}
++
++struct Trace {
++    base: usize,
++    start: Instant,
++    sent: AtomicUsize,
++    queue: SyncSender<Event>,
++}
++
++struct Event {
++    stage: &'static str,
++    time_us: u128,
++    thread: u32,
++    args: [u64; 5],
++}
++
++fn record(stage: &'static str, regs: &Regs, fifth: u8) {
++    emit(
++        stage,
++        [regs.rcx, regs.rdx, regs.r8, regs.r9, u64::from(fifth)],
++    );
++}
++
++fn emit(stage: &'static str, args: [u64; 5]) {
++    let Some(trace) = TRACE.get() else { return };
++    if trace.sent.fetch_add(1, Ordering::Relaxed) >= LIMIT {
++        return;
++    }
++    // SAFETY: Win32 query of the currently executing thread, with no parameters.
++    let thread = unsafe { GetCurrentThreadId() };
++    let event = Event {
++        stage,
++        time_us: trace.start.elapsed().as_micros(),
++        thread,
++        args,
++    };
++    if trace.queue.try_send(event).is_err() {
++        DROPPED.fetch_add(1, Ordering::Relaxed);
++    }
++}
++
++unsafe extern "C" fn create_request(regs: *mut Regs) {
++    // SAFETY: this trampoline runs on a Win64 call edge. The saved return slot
++    // is followed by the four home slots and this call's fifth stack argument.
++    let fifth = unsafe {
++        std::ptr::addr_of!((*regs).ret)
++            .cast::<u8>()
++            .add(0x28)
++            .read()
++    };
++    // SAFETY: callhook passes the saved registers for the duration of the callback.
++    let regs = unsafe { &*regs };
++    record("create_request", regs, fifth);
++    replica_probe::on_population_tick(regs.rcx as u32);
++}
++
++unsafe extern "C" fn initialize_ped(regs: *mut Regs) {
++    // SAFETY: callhook passes the saved registers for the duration of the callback.
++    record("initialize_ped", unsafe { &*regs }, 0);
++}
++
++unsafe extern "C" fn register_ped(regs: *mut Regs) {
++    // SAFETY: callhook passes the saved registers for the duration of the callback.
++    record("register_ped", unsafe { &*regs }, 0);
++}
++
++unsafe extern "C" fn release_request(regs: *mut Regs) {
++    // SAFETY: callhook passes the saved registers for the duration of the callback.
++    record("release_request", unsafe { &*regs }, 0);
++}
++
++unsafe extern "C" fn free_notification(regs: *mut Regs) {
++    // SAFETY: callhook passes the saved registers for the duration of the callback.
++    record("free_notification", unsafe { &*regs }, 0);
++}
++
++unsafe extern "C" fn population_release(regs: *mut Regs) {
++    // SAFETY: callhook passes the saved registers for the duration of the callback.
++    let regs = unsafe { &*regs };
++    record("population_release", regs, 0);
++    replica_probe::on_release(regs.rcx as usize);
++}
++
++unsafe extern "C" fn population_free(regs: *mut Regs) {
++    // SAFETY: callhook passes the saved registers for the duration of the callback.
++    let regs = unsafe { &*regs };
++    record("population_free", regs, 0);
++    replica_probe::on_free(regs.rdx as usize);
++}
++
++unsafe extern "C" fn world_insert(regs: *mut Regs) {
++    // SAFETY: callhook supplies the saved argument registers until this returns.
++    record("world_insert", unsafe { &*regs }, 0);
++}
++
++unsafe extern "C" fn scene_tick(_: *mut Regs) {
++    if let Some(boot) = BOOT_TRACE.get() {
++        if !boot.scene.swap(true, Ordering::Relaxed) {
++            let _ = boot.scene_at.set(Instant::now());
++            emit("boot_first_scene_tick", [0; 5]);
++        }
++        if !boot.local_ped.load(Ordering::Relaxed)
++            && let Some([x, y, z]) = replica_probe::boot_local_position(boot.base)
++            && !boot.local_ped.swap(true, Ordering::Relaxed)
++        {
++            emit(
++                "boot_first_local_ped",
++                [
++                    x.to_bits().into(),
++                    y.to_bits().into(),
++                    z.to_bits().into(),
++                    0,
++                    0,
++                ],
++            );
++        }
++        match WORLD_BOOT_PROBE.get() {
++            Some(WorldBootProbe::ScriptlessRender) => try_scriptless_presentation(boot, false),
++            Some(WorldBootProbe::ScriptlessWorld) => {
++                try_scriptless_presentation(boot, true);
++                try_scriptless_fade(boot);
++            }
++            _ => {}
++        }
++    }
++    replica_probe::on_scene_tick();
++}
++
++fn try_scriptless_presentation(boot: &BootTrace, world: bool) {
++    if SCRIPTLESS_RENDER_REQUESTED.load(Ordering::Relaxed)
++        || !boot.scene_at.get().is_some_and(|start| start.elapsed() >= Duration::from_secs(4))
++    {
++        return;
++    }
++    let Some([x, y, z]) = replica_probe::boot_local_position(boot.base) else { return };
++    if (x - FREE_WORLD_ORIGIN[0]).hypot(y - FREE_WORLD_ORIGIN[1]) > 25.0 || !(1.0..=25.0).contains(&z) {
++        return;
++    }
++    let state = replica_probe::read::<u32>(boot.base + 0x0745_3ed0).unwrap_or_default();
++    let view = replica_probe::read::<usize>(boot.base + 0x0745_3ed8).unwrap_or_default();
++    if !(2..=5).contains(&state) || view == 0
++        || SCRIPTLESS_RENDER_REQUESTED.swap(true, Ordering::AcqRel)
++    {
++        return;
++    }
++    emit("scriptless_render_requested", [state.into(), x.to_bits().into(), y.to_bits().into(), z.to_bits().into(), 0]);
++    // SAFETY: verified native callers pass 1 to close the load renderer. This call runs on the game's scene thread.
++    let finish: extern "system" fn(u32) = unsafe { std::mem::transmute(boot.base + 0x01d5_d040) };
++    finish(1);
++    let after = replica_probe::read::<u32>(boot.base + 0x0745_3ed0).unwrap_or(u32::MAX);
++    emit("scriptless_render_returned", [after.into(), 0, 0, 0, 0]);
++    if after == 0 && (world || state == 2) {
++        // The gameplay update at 0x00a16314 requests the default renderer
++        // through 0x01cccdc0. This also runs its native readiness check.
++        let registration = if world { 0x01cc_cdc0 } else { 0x0225_7da0 };
++        let register: extern "system" fn() = unsafe { std::mem::transmute(boot.base + registration) };
++        register();
++        let [callback, context, extra, cleanup] = replica_probe::read::<[usize; 4]>(boot.base + 0x0a21_0d40)
++            .unwrap_or_default()
++            .map(|address| address.saturating_sub(boot.base) as u64);
++        emit("scriptless_render_registered", [callback, context, extra, cleanup, registration as u64]);
++    }
++}
++
++fn try_scriptless_fade(boot: &BootTrace) {
++    if free_world_ready()
++        || !SCRIPTLESS_DEFAULT_RETAINED.load(Ordering::Relaxed)
++        || replica_probe::read::<u8>(boot.base + 0x075d_edc1) != Some(1)
++        || replica_probe::read::<u32>(boot.base + 0x0745_3ed0) != Some(0)
++    {
++        return;
++    }
++    let channel = replica_probe::read::<i32>(boot.base + 0x098c_1420).unwrap_or(-1);
++    let Some(alpha) = replica_probe::read::<f32>(boot.base + 0x098c_143c) else { return };
++    if SCRIPTLESS_FADE_REQUESTED.load(Ordering::Relaxed) && channel == -1 && alpha == 0.0 {
++        FREE_WORLD_READY.store(true, Ordering::Release);
++        emit("free_world_ready", [0; 5]);
++        return;
++    }
++    let color = replica_probe::read::<u32>(boot.base + 0x098c_1440).unwrap_or_default();
++    if channel != 2 || color != 0xff00_0000 || !alpha.is_finite() || alpha < 0.99 {
++        return;
++    }
++    if SCRIPTLESS_FADE_REQUESTED.swap(true, Ordering::AcqRel) {
++        return;
++    }
++    // SAFETY: the native transition at 0x02b1cd19 invokes this same
++    // fade-in routine with the active color and channel 2.
++    let fade_in: extern "system" fn(u32, *const u32, i32, u32) =
++        unsafe { std::mem::transmute(boot.base + 0x01d8_7eb0) };
++    fade_in(300, &color, channel, 0);
++    emit("scriptless_fade_in", [channel as u64, alpha.to_bits().into(), color.into(), 300, 0]);
++}
++
++extern "system" fn probe_loading_callback() {
++    let Some(boot) = BOOT_TRACE.get() else { return };
++    let after_close = SCRIPTLESS_RENDER_REQUESTED.load(Ordering::Acquire)
++        && replica_probe::read::<u32>(boot.base + 0x0745_3ed0) == Some(0);
++    let entry = if after_close {
++        if !SCRIPTLESS_DEFAULT_RETAINED.swap(true, Ordering::Relaxed) {
++            let reason = replica_probe::read::<u8>(boot.base + 0x0745_3ebc).unwrap_or_default();
++            emit("scriptless_default_requested_again", [reason.into(), 0, 0, 0, 0]);
++        }
++        0x01cc_cdc0
++    } else {
++        0x0225_7da0
++    };
++    // SAFETY: both routines are zero-argument registration paths from the caller at 0x00a16290.
++    let register: extern "system" fn() = unsafe { std::mem::transmute(boot.base + entry) };
++    register();
++}
++
++unsafe extern "C" fn motion_load(regs: *mut Regs) {
++    // SAFETY: callhook supplies the resource and source arguments of the MoVE loader.
++    record("motion_load", unsafe { &*regs }, 0);
++}
++
++unsafe extern "C" fn appearance_apply(regs: *mut Regs) {
++    let Some(trace) = TRACE.get() else { return };
++    // SAFETY: callhook supplies the argument registers of the verified entry.
++    let regs = unsafe { &*regs };
++    let ped = regs.rcx as usize;
++    let Some(previous) = replica_probe::read::<u32>(ped + 0xa0) else {
++        return;
++    };
++    let stage = if replica_probe::is_local_ped(trace.base, ped) {
++        "appearance_apply_local"
++    } else {
++        "appearance_apply"
++    };
++    emit(
++        stage,
++        [
++            regs.rcx,
++            u64::from(regs.rdx as u32),
++            u64::from(previous),
++            u64::from(regs.r9 != 0),
++            regs.ret.checked_sub(trace.base as u64 + 5).unwrap_or(0),
++        ],
++    );
++}
++
++unsafe extern "C" fn level_manifest(_: *mut Regs) {
++    emit("boot_level_manifest_request", [0; 5]);
++}
++
++unsafe extern "C" fn world_mode(regs: *mut Regs) {
++    let Some(trace) = TRACE.get() else { return };
++    // SAFETY: callhook supplies the world-mode selector's saved arguments.
++    let regs = unsafe { &mut *regs };
++    let state = regs.rcx as usize;
++    let Some(header) = replica_probe::read::<[u32; 20]>(state) else {
++        return;
++    };
++    let caller = regs.ret.saturating_sub(trace.base as u64 + 5);
++    let requested = regs.rdx as u32;
++    emit(
++        "world_mode_requested",
++        [
++            requested.into(),
++            u64::from(regs.r8 as u32),
++            u64::from(regs.r9 as u32),
++            u64::from(header[0x40 / 4]),
++            caller,
++        ],
++    );
++    if let Some(phase) = replica_probe::read::<[u32; 4]>(state + 0x70) {
++        let [current, next, previous_step, step] = phase;
++        emit(
++            "world_mode_state",
++            [state as u64, current.into(), next.into(), previous_step.into(), step.into()],
++        );
++    }
++    if caller == 0x01b6_b7a7 && requested == 0x5b5e_effe && header[0x40 / 4] == 0 {
++        match WORLD_BOOT_PROBE.get() {
++            Some(WorldBootProbe::OmitStory) => {
++                // The native selector uses zero to continue without changing the mode.
++                regs.rdx = 0;
++                emit("world_mode_selection_skipped", [requested.into(), 0, 0, 0, 0]);
++            }
++            Some(WorldBootProbe::ResumeFlag | WorldBootProbe::SavedStyle) if regs.r8 & 0xff == 0 => {
++                // The unmodified checkpoint supplies 1 in this argument's low byte.
++                regs.r8 |= 1;
++                emit("world_mode_resume_flag", [requested.into(), regs.r8, 0, 0, 0]);
++            }
++            _ => {}
++        }
++    }
++    let count = header[0x30 / 4] as usize;
++    if !(1..=64).contains(&count) || !count.is_power_of_two() {
++        return;
++    }
++    let table = (u64::from(header[15]) << 32) | u64::from(header[14]);
++    for group in 0..count {
++        let Some(bytes) = replica_probe::read::<[u8; 0x290]>(table as usize + group * 0x290) else {
++            break;
++        };
++        for (slot, marker) in bytes[..16].iter().enumerate() {
++            if *marker >= 0x80 {
++                continue;
++            }
++            let offset = 0x10 + slot * 0x28;
++            let field = |at| {
++                u64::from(u32::from_le_bytes(bytes[offset + at..offset + at + 4].try_into().unwrap()))
++            };
++            emit("world_mode_catalog", [field(0), field(4), field(8), field(12), field(16)]);
++        }
++    }
++}
++
++unsafe extern "C" fn world_build_request(regs: *mut Regs) {
++    // SAFETY: callhook supplies the verified Story000 request builder's arguments.
++    let regs = unsafe { &mut *regs };
++    let new_game = regs.r8 as u8;
++    if new_game == 1 && matches!(WORLD_BOOT_PROBE.get(), Some(WorldBootProbe::SavedStyle)) {
++        regs.r8 &= !0xff;
++    }
++    emit(
++        "world_build_request",
++        [new_game.into(), (regs.r8 as u8).into(), (regs.r9 as u8).into(), 0, 0],
++    );
++}
++
++unsafe extern "C" fn world_content(regs: *mut Regs) {
++    // SAFETY: the verified content receiver reads the parsed request via RDX.
++    let regs = unsafe { &*regs };
++    if let Some([action, mode, buckets, parameters]) = replica_probe::read::<[u32; 4]>(regs.rdx as usize) {
++        emit(
++            "world_content_request",
++            [action.into(), mode.into(), buckets.into(), parameters.into(), regs.r8],
++        );
++        if let Some(trace) = TRACE.get() {
++            emit("world_content_origin", [regs.ret.saturating_sub(trace.base as u64 + 5), 0, 0, 0, 0]);
++        }
++    }
++}
++
++extern "system" fn probe_content_dispatch(state: usize, request: usize, flags: u32) -> u32 {
++    let Some(trace) = TRACE.get() else { return 0 };
++    let scene_loaded = BOOT_TRACE.get().is_some_and(|boot| boot.scene.load(Ordering::Relaxed));
++    if scene_loaded
++        && flags == 0
++        && let Some([0, 0x5b5e_effe, 1, 2]) = replica_probe::read::<[u32; 4]>(request)
++    {
++        emit("world_content_omitted", [0, 0x5b5e_effe, 1, 2, 0]);
++        return 1;
++    }
++    // SAFETY: verified native entry and argument layout at all replaced direct calls.
++    let dispatch: extern "system" fn(usize, usize, u32) -> u32 =
++        unsafe { std::mem::transmute(trace.base + WORLD_CONTENT_ENTRY) };
++    dispatch(state, request, flags)
++}
++
++extern "system" fn probe_scriptless_ready() -> u8 {
++    let Some(boot) = BOOT_TRACE.get() else { return 0 };
++    let ready = replica_probe::read::<u8>(boot.base + 0x0a94_3a00).unwrap_or_default();
++    if ready != 0 {
++        return ready;
++    }
++    let elapsed = boot.scene_at.get().map_or(Duration::ZERO, Instant::elapsed);
++    let position = replica_probe::boot_local_position(boot.base);
++    let second = elapsed.as_secs() as u32;
++    if second <= 15 && SCRIPTLESS_QUERY_SECOND.swap(second, Ordering::Relaxed) != second {
++        let [x, y, z] = position.unwrap_or([f32::NAN; 3]);
++        emit("world_scriptless_query", [second.into(), x.to_bits().into(), y.to_bits().into(), z.to_bits().into(), 0]);
++    }
++    let Some([x, y, z]) = position.filter(|_| elapsed >= Duration::from_millis(1500)) else { return 0 };
++    // Wait for the streamed sector and ground near the observed scriptless spawn.
++    if (x + 1782.7).hypot(y + 1913.0) > 25.0 || !(1.0..=25.0).contains(&z) {
++        return 0;
++    }
++    if !SCRIPTLESS_FINISH_REPORTED.swap(true, Ordering::Relaxed) {
++        emit("world_scriptless_ready", [x.to_bits().into(), y.to_bits().into(), z.to_bits().into(), 0, 0]);
++    }
++    1
++}
++
++unsafe extern "C" fn content_item(regs: *mut Regs) {
++    // SAFETY: the verified lookup uses pointers to two 32-bit hashes.
++    let regs = unsafe { &*regs };
++    let Some(group) = replica_probe::read::<u32>(regs.rdx as usize) else { return };
++    let Some(item) = replica_probe::read::<u32>(regs.r8 as usize) else { return };
++    let operation = regs.r9 as u32;
++    let Ok(mut seen) = CONTENT_ITEMS_SEEN.try_lock() else { return };
++    if seen.len() >= 256 || seen.contains(&(group, item, operation)) {
++        return;
++    }
++    seen.push((group, item, operation));
++    emit("world_content_item", [group.into(), item.into(), operation.into(), 0, 0]);
++}
++
++unsafe extern "C" fn world_cinematic(regs: *mut Regs) {
++    let Some(trace) = TRACE.get() else { return };
++    // SAFETY: this entry reads the scene key at +0x60 and the skip flag at +0x7c.
++    let regs = unsafe { &*regs };
++    let Some(fields) = replica_probe::read::<[u32; 8]>(regs.rcx as usize + 0x60) else {
++        return;
++    };
++    let key = fields[0];
++    let source = regs.ret.saturating_sub(trace.base as u64);
++    let Ok(mut seen) = CINEMATICS_SEEN.try_lock() else { return };
++    if seen.len() >= 32 || seen.contains(&(key, source)) {
++        return;
++    }
++    seen.push((key, source));
++    emit(
++        "world_cinematic",
++        [key.into(), source, fields[4].into(), fields[6].into(), fields[7].into()],
++    );
++}
++
++unsafe extern "C" fn world_scene_event(regs: *mut Regs) {
++    // SAFETY: the two verified calls send an event code in DL.
++    let regs = unsafe { &*regs };
++    let phase = regs.rdx as u8;
++    if phase == 2 && let Some(trace) = TRACE.get() {
++        let base = trace.base;
++        let state = replica_probe::read::<u8>(base + 0x0712_75f8).unwrap_or(u8::MAX);
++        let loading = replica_probe::read::<u8>(base + 0x098f_84aa).unwrap_or(u8::MAX);
++        let ready = replica_probe::read::<u8>(base + 0x0a94_3a00).unwrap_or(u8::MAX);
++        let step = replica_probe::read::<usize>(base + 0x0712_73c8)
++            .and_then(|loader| replica_probe::read::<u8>(loader + 0x12))
++            .unwrap_or(u8::MAX);
++        let current = u32::from_le_bytes([state, loading, ready, step]);
++        if WORLD_LOADING_FLAGS.swap(current, Ordering::Relaxed) != current {
++            emit("world_loading_flags", [state.into(), loading.into(), ready.into(), step.into(), 0]);
++        }
++    }
++    if !(1..=2).contains(&phase)
++        || WORLD_SCENE_EVENTS.fetch_or(1 << phase, Ordering::Relaxed) & (1 << phase) != 0
++    {
++        return;
++    }
++    let skip_iis = TRACE.get().and_then(|trace| replica_probe::read::<u8>(trace.base + 0x074f_c238));
++    emit(
++        "world_scene_event",
++        [regs.rcx, phase.into(), regs.r8, skip_iis.unwrap_or_default().into(), 0],
++    );
++}
++
++unsafe extern "C" fn frontend_method(regs: *mut Regs) {
++    let Some(trace) = TRACE.get() else { return };
++    // SAFETY: the six verified sites pass a pointer to the method key.
++    let regs = unsafe { &*regs };
++    let key = replica_probe::read::<u32>(regs.rdx as usize).unwrap_or_default();
++    emit("frontend_method", [key.into(), regs.ret.saturating_sub(trace.base as u64 + 5), regs.rcx, 0, 0]);
++}
++
++unsafe extern "C" fn presentation_callback(regs: *mut Regs) {
++    let Some(trace) = TRACE.get() else { return };
++    // SAFETY: callhook supplies the captured arguments at the verified transition sites.
++    let regs = unsafe { &*regs };
++    emit("presentation_callback", [regs.ret.saturating_sub(trace.base as u64 + 5), u64::from(regs.rcx as u32), u64::from(regs.rdx as u32), 0, 0]);
++}
++
++unsafe extern "C" fn load_game_object(_: *mut Regs) {
++    emit("boot_frontend_load_object", [0; 5]);
++}
++
++unsafe extern "C" fn psin_parse(regs: *mut Regs) {
++    // SAFETY: the verified entry reads the input in R8 and uses R9D as its byte count.
++    let regs = unsafe { &*regs };
++    let size = regs.r9 as u32;
++    if size < 16 {
++        return;
++    }
++    let Some(header) = replica_probe::read::<[u8; 16]>(regs.r8 as usize) else {
++        return;
++    };
++    if &header[..4] != b"PSIN" {
++        return;
++    }
++    let word = |offset| u32::from_be_bytes(header[offset..offset + 4].try_into().unwrap());
++    let descriptor = word(4);
++    if !(16..=size).contains(&descriptor) {
++        return;
++    }
++    let origin = TRACE
++        .get()
++        .and_then(|trace| regs.ret.checked_sub(trace.base as u64 + 5))
++        .unwrap_or(0);
++    emit(
++        "psin_parse",
++        [
++            word(8).into(),
++            size.into(),
++            descriptor.into(),
++            word(12).into(),
++            origin,
++        ],
++    );
++}
++
++fn write_trace(
++    mut output: BufWriter<std::fs::File>,
++    receiver: Receiver<Event>,
++) -> std::io::Result<()> {
++    let mut since_flush = 0;
++    loop {
++        match receiver.recv_timeout(Duration::from_millis(150)) {
++            Ok(event) => {
++                let [a, b, c, d, e] = event.args;
++                writeln!(
++                    output,
++                    "{},{},{},{a:x},{b:x},{c:x},{d:x},{e:x},{}",
++                    event.time_us,
++                    event.stage,
++                    event.thread,
++                    DROPPED.load(Ordering::Relaxed)
++                )?;
++                since_flush += 1;
++            }
++            Err(RecvTimeoutError::Timeout) if since_flush == 0 => continue,
++            Err(RecvTimeoutError::Timeout) => since_flush = 64,
++            Err(RecvTimeoutError::Disconnected) => return output.flush(),
++        }
++        if since_flush >= 64 {
++            output.flush()?;
++            since_flush = 0;
++        }
++    }
++}
++
++// Read the instruction sequence from the local image after verifying its fingerprint.
++unsafe fn hook_verified_entry(
++    base: usize,
++    image_len: usize,
++    entry: usize,
++    (size, expected): (usize, u64),
++    before: Before,
++) -> Result<()> {
++    ensure!(entry + size <= image_len, "CPed entry is outside the image");
++    // SAFETY: this slice lies within the verified image. Copy it before modifying the entry.
++    let prologue = unsafe { std::slice::from_raw_parts((base + entry) as *const u8, size) }.to_vec();
++    let fingerprint = prologue.iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
++        (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
++    });
++    ensure!(fingerprint == expected, "CPed prologue at {entry:#x} differs");
++    // SAFETY: the verified prologue ends on a complete instruction and the title is idle.
++    unsafe { callhook::hook_entry(base + entry, &prologue, before) }
++}
++
++/// Install only on the exact image and only if all call targets still match.
++///
++/// # Safety
++/// The image is mapped at `base` and no title code is executing yet.
++pub unsafe fn install(base: usize, len: usize, hash: &str) -> Result<()> {
++    let Some(path) = std::env::var_os("DARNER_CPED_TRACE").filter(|value| !value.is_empty()) else {
++        return Ok(());
++    };
++    ensure!(
++        hash == BUILD,
++        "CPed trace requires the verified Scarlett image"
++    );
++    let motion_site = std::env::var_os("DARNER_CPED_MOTION_TRACE").map(|_| MOTION_SITE);
++    let psin_trace = std::env::var_os("DARNER_CPED_MISSION_TRACE").is_some();
++    let boot_trace = std::env::var_os("DARNER_CPED_BOOT_TRACE").is_some();
++    let world_mode_trace = std::env::var_os("DARNER_CPED_WORLD_MODE_TRACE").is_some();
++    let presentation_trace = std::env::var_os("DARNER_CPED_PRESENTATION_TRACE").is_some();
++    let sites = || {
++        SITES
++            .into_iter()
++            .chain(motion_site)
++            .chain(boot_trace.then_some(BOOT_SITES).into_iter().flatten())
++            .chain(world_mode_trace.then_some(WORLD_REQUEST_SITE))
++            .chain(world_mode_trace.then_some(WORLD_SCENE_SITES).into_iter().flatten())
++            .chain(presentation_trace.then_some(PRESENTATION_SITES).into_iter().flatten())
++    };
++    for (site, target, _) in sites() {
++        ensure!(
++            site + 5 <= len && target < len,
++            "CPed call site is outside the image"
++        );
++        // SAFETY: all five bytes are in the exact mapped title image.
++        let code = unsafe { std::slice::from_raw_parts((base + site) as *const u8, 5) };
++        ensure!(
++            callhook::is_call_to(code, base + site, base + target),
++            "CPed call at {site:#x} differs"
++        );
++    }
++    let file = OpenOptions::new()
++        .write(true)
++        .create_new(true)
++        .open(&path)
++        .context("creating CPed CSV")?;
++    let mut output = BufWriter::new(file);
++    writeln!(output, "time_us,stage,thread,rcx,rdx,r8,r9,stack5,dropped")?;
++    output.flush()?;
++    for (site, target, before) in sites() {
++        // SAFETY: verified the call bytes above, and the title has not started.
++        unsafe { callhook::redirect_call(base + site, base + target, before) }?;
++    }
++    if psin_trace {
++        // SAFETY: the verified, mapped title has not started.
++        unsafe { hook_verified_entry(base, len, PSIN_ENTRY, PSIN_PROLOGUE, psin_parse) }?;
++    }
++    if world_mode_trace {
++        for (entry, prologue, before) in [
++            (WORLD_MODE_ENTRY, WORLD_MODE_PROLOGUE, world_mode as Before),
++            (WORLD_CONTENT_ENTRY, WORLD_CONTENT_PROLOGUE, world_content as Before),
++            (CONTENT_ITEM_ENTRY, CONTENT_ITEM_PROLOGUE, content_item as Before),
++            (CINEMATIC_ENTRY, CINEMATIC_PROLOGUE, world_cinematic as Before),
++        ] {
++            // SAFETY: the verified image has not started.
++            unsafe { hook_verified_entry(base, len, entry, prologue, before) }?;
++        }
++        match std::env::var("DARNER_CPED_WORLD_BOOT_PROBE").as_deref() {
++            Ok("OmitStory") => { let _ = WORLD_BOOT_PROBE.set(WorldBootProbe::OmitStory); }
++            Ok("ResumeFlag") => { let _ = WORLD_BOOT_PROBE.set(WorldBootProbe::ResumeFlag); }
++            Ok("SavedStyle") => { let _ = WORLD_BOOT_PROBE.set(WorldBootProbe::SavedStyle); }
++            Ok("ScriptlessRender") => { let _ = WORLD_BOOT_PROBE.set(WorldBootProbe::ScriptlessRender); }
++            Ok("ScriptlessWorld") => {
++                let _ = WORLD_BOOT_PROBE.set(WorldBootProbe::ScriptlessWorld);
++                const SITE: usize = 0x00a1_62f7;
++                ensure!(SITE + 5 <= len, "Loading callback registration is outside the image");
++                // SAFETY: the verified image calls the same zero-argument registrar here.
++                unsafe {
++                    callhook::replace_call(base + SITE, base + 0x0225_7da0, probe_loading_callback as *const () as usize)
++                }?;
++            }
++            Ok("SkipIIS") => darner_hle::runtime::set_title_args(vec!["-skipToIIS".into()]),
++            Ok("OmitContent") => {
++                for site in WORLD_CONTENT_CALLS {
++                    ensure!(site + 5 <= len, "World content call is outside the image");
++                    // SAFETY: the replacement keeps the observed call ABI and forwards other requests.
++                    unsafe { callhook::replace_call(base + site, base + WORLD_CONTENT_ENTRY, probe_content_dispatch as *const () as usize) }?;
++                }
++            }
++            Ok("ScriptlessFinish") => {
++                let site = 0x0081_26e5;
++                let target = 0x002e_3ee0;
++                ensure!(site + 5 <= len && target < len, "World load query is outside the image");
++                // SAFETY: the verified query has no arguments and returns the ready byte in AL.
++                unsafe { callhook::replace_call(base + site, base + target, probe_scriptless_ready as *const () as usize) }?;
++            }
++            _ => {}
++        }
++    }
++    if std::env::var_os("DARNER_CPED_APPEARANCE_TRACE").is_some() {
++        // SAFETY: the verified image has not started.
++        unsafe { hook_verified_entry(base, len, APPEARANCE_ENTRY, APPEARANCE_PROLOGUE, appearance_apply) }?;
++    }
++    let (queue, receiver) = sync_channel(2048);
++    std::thread::Builder::new()
++        .name("darner-cped-trace".into())
++        .spawn(move || {
++            if let Err(error) = write_trace(output, receiver) {
++                eprintln!("CPed trace stopped writing: {error}");
++            }
++        })?;
++    ensure!(
++        TRACE
++            .set(Trace {
++                base,
++                start: Instant::now(),
++                sent: AtomicUsize::new(0),
++                queue
++            })
++            .is_ok(),
++        "CPed trace already installed"
++    );
++    if psin_trace && let Ok(epoch) = SystemTime::now().duration_since(UNIX_EPOCH) {
++        emit(
++            "boot_trace_epoch_ms",
++            [epoch.as_millis() as u64, 0, 0, 0, 0],
++        );
++    }
++    if boot_trace {
++        ensure!(
++            BOOT_TRACE
++                .set(BootTrace {
++                    base,
++                    scene: AtomicBool::new(false),
++                    scene_at: OnceLock::new(),
++                    local_ped: AtomicBool::new(false)
++                })
++                .is_ok(),
++            "boot trace already installed"
++        );
++    }
++    replica_probe::enable(base);
++    println!(
++        "CPED_TRACE_READY: {}",
++        std::path::Path::new(&path).display()
++    );
++    Ok(())
++}
+diff --git a/apps/darner/src/replica_probe.rs b/apps/darner/src/replica_probe.rs
+new file mode 100644
+--- /dev/null
++++ b/apps/darner/src/replica_probe.rs
+@@ -0,0 +1,1102 @@
++//! One opt-in character lifecycle test on the verified Scarlett image.
++
++use std::ffi::c_void;
++use std::io::{self, Write};
++use std::mem::{MaybeUninit, size_of, transmute};
++use std::net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
++use std::sync::Mutex;
++use std::sync::OnceLock;
++use std::sync::atomic::{
++    AtomicBool, AtomicU32, AtomicUsize,
++    Ordering::{AcqRel, Acquire, Relaxed, Release},
++};
++use std::time::{Duration, Instant};
++
++use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
++use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId};
++use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F7};
++use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
++
++use super::emit;
++
++#[path = "../../../../../multiplayer-native/replica-motion.rs"]
++mod motion;
++#[path = "../../../../../multiplayer-native/replica-wire.rs"]
++mod wire;
++use motion::{RemoteMotion, angle_difference, distance};
++
++const REPLICA_ENTER_DISTANCE: f32 = 45.0;
++const REPLICA_LEAVE_DISTANCE: f32 = 55.0;
++use wire::{Control, ControlReader, Snapshot};
++
++const LOCAL_PED: usize = 0x0ab5_6e38;
++const WORLD_CLOCK: usize = 0x0abb_ef40;
++const PED_POOL: usize = 0x0abb_6918;
++const MODEL_RESIDENT: usize = 0x005f_30e0;
++const INIT_REQUEST: usize = 0x009a_c2e0;
++const CREATE: usize = 0x03b6_a750;
++const REQUEST_REMOVE: usize = 0x0124_d700;
++const RESET_REF: usize = 0x050c_b0e0;
++const SET_DEFAULT_APPEARANCE: usize = 0x0128_ac60;
++const GET_PHYSICS_COMPONENT: usize = 0x04e2_5990;
++const SET_WORLD_POSITION: usize = 0x052a_e040;
++const SET_TRANSFORM: usize = 0x0527_0110;
++const MODEL_TABLE: usize = 0x076d_5c98;
++const MODEL_INDEX_MASK: u32 = 0x003f_ffff;
++
++const WAITING: usize = 0;
++const CREATING: usize = 1;
++const PRESENT: usize = 2;
++const MOVING: usize = 3;
++const MOVED: usize = 4;
++const REMOVING: usize = 5;
++const FINISHED: usize = 6;
++
++static PROBE: OnceLock<Probe> = OnceLock::new();
++
++struct Probe {
++    base: usize,
++    state: AtomicUsize,
++    armed: AtomicBool,
++    network: bool,
++    frame_updates: bool,
++    visual: bool,
++    free_world: bool,
++    checkpoint: Option<[f32; 3]>,
++    checkpoint_entered: AtomicBool,
++    entry: Mutex<Option<SessionEntry>>,
++    visual_placement: OnceLock<Pose>,
++    compared_components: AtomicBool,
++    local_model_index: OnceLock<u32>,
++    last_tick: AtomicU32,
++    remote: Mutex<Option<RemoteEntity>>,
++    rendered_entity: AtomicU32,
++    first_clock: AtomicU32,
++    activity_origin: OnceLock<[f32; 2]>,
++    created_at: AtomicU32,
++    ped: AtomicUsize,
++    tag: AtomicU32,
++}
++
++struct RemoteEntity {
++    id: u32,
++    appearance: u32,
++    motion: RemoteMotion,
++}
++
++#[derive(Clone, Copy)]
++enum SessionEntry {
++    Awaiting,
++    Pending([f32; 3]),
++    Placed,
++    Failed,
++}
++
++#[derive(Clone, Copy)]
++#[repr(C, align(16))]
++struct Pose([f32; 16]);
++
++#[repr(C, align(16))]
++struct Position([f32; 4]);
++
++#[repr(C, align(16))]
++struct Request([u8; 0x170]);
++
++pub(super) fn read<T: Copy>(address: usize) -> Option<T> {
++    if address < 0x10000 {
++        return None;
++    }
++    let mut value = MaybeUninit::<T>::uninit();
++    let mut count = 0;
++    // SAFETY: Win32 validates the source pages and writes only to this buffer.
++    let ok = unsafe {
++        ReadProcessMemory(
++            GetCurrentProcess(),
++            address as *const c_void,
++            value.as_mut_ptr().cast(),
++            size_of::<T>(),
++            &mut count,
++        )
++    };
++    if ok == 0 || count != size_of::<T>() {
++        return None;
++    }
++    // SAFETY: input types here are scalars and arrays with no invalid bit patterns.
++    Some(unsafe { value.assume_init() })
++}
++
++fn ped_pose(ped: usize) -> Option<Pose> {
++    if read::<u8>(ped + 0x30)? != 3 {
++        return None;
++    }
++    let mut pose = read::<[f32; 16]>(ped + 0x40)?;
++    let sector = read::<[i16; 2]>(ped + 0x7c)?;
++    // Expand the sector indices the same way the engine's request builder does.
++    pose[12] += f32::from(sector[0]) * 32.0;
++    pose[13] += f32::from(sector[1]) * 32.0;
++    pose[15] = 1.0;
++    pose.iter().all(|v| v.is_finite()).then_some(Pose(pose))
++}
++
++fn local_pose(base: usize) -> Option<Pose> {
++    let ped = read::<usize>(base + LOCAL_PED)?;
++    let pose = ped_pose(ped)?;
++    if read::<usize>(base + LOCAL_PED)? != ped {
++        return None;
++    }
++    Some(pose)
++}
++
++pub(super) fn boot_local_position(base: usize) -> Option<[f32; 3]> {
++    let Pose(pose) = local_pose(base)?;
++    Some([pose[12], pose[13], pose[14]])
++}
++
++pub(super) fn is_local_ped(base: usize, ped: usize) -> bool {
++    ped != 0 && read::<usize>(base + LOCAL_PED) == Some(ped)
++}
++
++fn placement(Pose(mut pose): Pose, face_player: bool) -> Option<Pose> {
++    let [x, y] = [pose[4], pose[5]];
++    let length = x.hypot(y);
++    if !(0.9..=1.1).contains(&length) {
++        return None;
++    }
++    // Place the test character in front of and slightly right of the player.
++    pose[12] += (x * 4.0 + y * 1.0) / length;
++    pose[13] += (y * 4.0 - x * 1.0) / length;
++    if face_player {
++        for index in [0, 1, 2, 4, 5, 6] {
++            pose[index] = -pose[index];
++        }
++    }
++    Some(Pose(pose))
++}
++
++fn local_model_index(base: usize) -> Option<u32> {
++    let ped = read::<usize>(base + LOCAL_PED)?;
++    let model = read::<usize>(ped + 0x20).filter(|model| *model >= 0x10000)?;
++    let table = read::<usize>(base + MODEL_TABLE)?;
++    let stride = read::<u32>(base + MODEL_TABLE + 8)? as usize;
++    let capacity = read::<u32>(base + MODEL_TABLE + 12)? as usize;
++    if stride != size_of::<usize>() || !(1..=65_536).contains(&capacity) {
++        return None;
++    }
++    // This table stores model pointers contiguously. A single read avoids calling
++    // the title's lookup routine for each unused slot.
++    let mut models = vec![0usize; capacity];
++    let size = size_of_val(models.as_slice());
++    let mut bytes = 0;
++    // SAFETY: Win32 validates the source. The vector owns a buffer of exactly size bytes.
++    let ok = unsafe {
++        ReadProcessMemory(
++            GetCurrentProcess(),
++            table as *const c_void,
++            models.as_mut_ptr().cast(),
++            size,
++            &mut bytes,
++        )
++    };
++    if ok == 0 || bytes != size || read::<usize>(base + LOCAL_PED)? != ped {
++        return None;
++    }
++    models
++        .iter()
++        .position(|candidate| *candidate == model)
++        .map(|index| index as u32)
++}
++
++fn slot_tag(base: usize, ped: usize) -> Option<u32> {
++    let pool = read::<usize>(base + PED_POOL)?;
++    let offset = ped.checked_sub(read::<usize>(pool)?)?;
++    let stride = read::<u32>(pool + 8)? as usize;
++    if stride == 0 || offset % stride != 0 {
++        return None;
++    }
++    let index = offset / stride;
++    if index >= read::<u32>(pool + 0x0c)? as usize {
++        return None;
++    }
++    let mask = read::<u32>(pool + 0x30)?;
++    let marks = read::<usize>(pool + 0x28)?;
++    let tag = read::<u32>(marks + 4 * index)?;
++    (mask != 0 && tag & mask == mask).then_some((tag & 0x07fe_0000) | index as u32)
++}
++
++fn pose_event(stage: &'static str, ped: usize, pose: &Pose, model_or_tag: u32) {
++    emit(
++        stage,
++        [
++            ped as u64,
++            pose.0[12].to_bits().into(),
++            pose.0[13].to_bits().into(),
++            pose.0[14].to_bits().into(),
++            model_or_tag.into(),
++        ],
++    );
++}
++
++pub(super) fn enable(base: usize) {
++    let port = std::env::var("DARNER_CPED_LOOPBACK_PORT")
++        .ok()
++        .and_then(|value| value.parse::<u16>().ok())
++        .filter(|port| *port != 0);
++    if port.is_none()
++        && std::env::var_os("DARNER_CPED_REPLICA_PROBE").as_deref()
++            != Some(std::ffi::OsStr::new("1"))
++    {
++        return;
++    }
++    let manual = std::env::var("DARNER_CPED_REPLICA_MANUAL").as_deref() == Ok("1");
++    let visual = std::env::var("DARNER_CPED_VISUAL").as_deref() == Ok("1");
++    let free_world = std::env::var("DARNER_CPED_FREE_WORLD").as_deref() == Ok("1");
++    let frame_updates = visual
++        || port.is_some()
++        || std::env::var("DARNER_CPED_FRAME_UPDATES").as_deref() == Ok("1");
++    let checkpoint = std::env::var("DARNER_CPED_CHECKPOINT")
++        .ok()
++        .and_then(|value| {
++            let values: [f32; 3] = value
++                .split(',')
++                .map(str::parse)
++                .collect::<Result<Vec<_>, _>>()
++                .ok()?
++                .try_into()
++                .ok()?;
++            values.iter().all(|v| v.is_finite()).then_some(values)
++        })
++        .or_else(|| free_world.then_some(super::FREE_WORLD_ORIGIN));
++    let _ = PROBE.set(Probe {
++        base,
++        state: AtomicUsize::new(WAITING),
++        armed: AtomicBool::new(!manual),
++        network: port.is_some(),
++        frame_updates,
++        visual,
++        free_world,
++        checkpoint,
++        checkpoint_entered: AtomicBool::new(checkpoint.is_none()),
++        entry: Mutex::new(
++            std::env::var_os("DARNER_CPED_HOST_ENTRY").map(|_| SessionEntry::Awaiting),
++        ),
++        visual_placement: OnceLock::new(),
++        compared_components: AtomicBool::new(false),
++        local_model_index: OnceLock::new(),
++        last_tick: AtomicU32::new(0),
++        remote: Mutex::new(None),
++        rendered_entity: AtomicU32::new(0),
++        first_clock: AtomicU32::new(0),
++        activity_origin: OnceLock::new(),
++        created_at: AtomicU32::new(0),
++        ped: AtomicUsize::new(0),
++        tag: AtomicU32::new(0),
++    });
++    if manual {
++        let _ = std::thread::Builder::new()
++            .name("darner-cped-trigger".into())
++            .spawn(wait_for_trigger);
++    }
++    if let Some(port) = port {
++        if let Err(error) = start_peer(port) {
++            eprintln!("CPed loopback: {error}");
++        }
++    }
++    println!("CPED_REPLICA_PROBE_READY");
++}
++
++fn start_peer(port: u16) -> io::Result<()> {
++    let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
++    let endpoint = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
++    socket.connect(endpoint)?;
++    std::thread::Builder::new()
++        .name("darner-replica-udp".into())
++        .spawn(move || {
++            let Some(probe) = PROBE.get() else { return };
++            loop {
++                let _ = run_peer(probe, &socket, endpoint);
++                let Ok(mut remote) = probe.remote.lock() else {
++                    return;
++                };
++                *remote = None;
++                drop(remote);
++                std::thread::sleep(Duration::from_millis(500));
++            }
++        })?;
++    println!("CPED_LOOPBACK_READY: 127.0.0.1:{port} TCP + UDP");
++    Ok(())
++}
++
++fn run_peer(probe: &Probe, socket: &UdpSocket, endpoint: SocketAddr) -> io::Result<()> {
++    if let Some(entry) = probe
++        .entry
++        .lock()
++        .map_err(|_| io::Error::other("entry lock"))?
++        .as_mut()
++    {
++        *entry = SessionEntry::Awaiting;
++    }
++    let mut tcp = TcpStream::connect_timeout(&endpoint, Duration::from_millis(500))?;
++    tcp.set_nodelay(true)?;
++    tcp.set_write_timeout(Some(Duration::from_millis(500)))?;
++    tcp.write_all(
++        &Control::Join {
++            udp_port: socket.local_addr()?.port(),
++        }
++        .encode(),
++    )?;
++    tcp.set_nonblocking(true)?;
++    let mut control = ControlReader::default();
++    let mut buffer = [0; u16::MAX as usize];
++    let mut sequence = 0u32;
++    let send_interval = Duration::from_millis(50);
++    let mut next_send = Instant::now();
++    let checkpoint_deadline = next_send + Duration::from_secs(120);
++    let mut checkpoint_entered = probe.checkpoint_entered.load(Acquire);
++    let mut read_timeout = Duration::ZERO;
++    loop {
++        while let Some(event) = control.poll(&mut tcp)? {
++            let mut remote = probe
++                .remote
++                .lock()
++                .map_err(|_| io::Error::other("remote entity lock"))?;
++            match event {
++                Control::Spawn { entity, appearance } => {
++                    *remote = Some(RemoteEntity {
++                        id: entity,
++                        appearance,
++                        motion: RemoteMotion::default(),
++                    });
++                    emit("server_spawn", [entity.into(), appearance.into(), 0, 0, 0]);
++                }
++                Control::Remove { entity } => {
++                    if remote.as_ref().is_some_and(|current| current.id == entity) {
++                        *remote = None;
++                    }
++                    emit("server_remove", [entity.into(), 0, 0, 0, 0]);
++                }
++                Control::Entry { xyz } => {
++                    let mut entry = probe
++                        .entry
++                        .lock()
++                        .map_err(|_| io::Error::other("entry lock"))?;
++                    let Some(checkpoint) = probe.checkpoint else {
++                        return Err(io::ErrorKind::InvalidData.into());
++                    };
++                    if !matches!(*entry, Some(SessionEntry::Awaiting))
++                        || distance(checkpoint, xyz) > 5.0
++                    {
++                        return Err(io::ErrorKind::InvalidData.into());
++                    }
++                    *entry = Some(SessionEntry::Pending(xyz));
++                    emit(
++                        "server_entry",
++                        [
++                            xyz[0].to_bits().into(),
++                            xyz[1].to_bits().into(),
++                            xyz[2].to_bits().into(),
++                            0,
++                            0,
++                        ],
++                    );
++                }
++                Control::Join { .. } => return Err(io::ErrorKind::InvalidData.into()),
++            }
++        }
++        let now = Instant::now();
++        if now >= next_send {
++            next_send = now + send_interval;
++            let entry_ready = matches!(
++                *probe
++                    .entry
++                    .lock()
++                    .map_err(|_| io::Error::other("entry lock"))?,
++                None | Some(SessionEntry::Placed)
++            );
++            if let Some(Pose(local)) = local_pose(probe.base) {
++                let xyz = [local[12], local[13], local[14]];
++                if !checkpoint_entered
++                    && entry_ready
++                    && let Some(target) = probe.checkpoint
++                    && distance(target, xyz) < 5.0
++                    && if probe.free_world {
++                        super::free_world_ready()
++                    } else {
++                        darner_hle::modules::lifecycle::show_checkpoint_window()
++                    }
++                {
++                    checkpoint_entered = true;
++                    probe.checkpoint_entered.store(true, Release);
++                    emit(
++                        if probe.free_world { "free_world_entered" } else { "checkpoint_entered" },
++                        [
++                            xyz[0].to_bits().into(),
++                            xyz[1].to_bits().into(),
++                            xyz[2].to_bits().into(),
++                            0,
++                            0,
++                        ],
++                    );
++                }
++                if checkpoint_entered && entry_ready {
++                    let snapshot = Snapshot {
++                        sequence,
++                        xyz,
++                        heading: local[4].atan2(local[5]),
++                    };
++                    let _ = socket.send(&snapshot.encode());
++                    sequence = sequence.wrapping_add(1);
++                }
++            }
++            if !(checkpoint_entered && entry_ready) && now >= checkpoint_deadline {
++                eprintln!("The game did not reach the configured session entry");
++                std::process::exit(2);
++            }
++        }
++        let wait_ms = next_send
++            .saturating_duration_since(Instant::now())
++            .as_millis()
++            .max(1) as u64;
++        let timeout = Duration::from_millis(wait_ms);
++        if timeout != read_timeout {
++            socket.set_read_timeout(Some(timeout))?;
++            read_timeout = timeout;
++        }
++        match socket.recv(&mut buffer) {
++            Ok(count) => {
++                if let Some((entity, snapshot)) = wire::decode_state(&buffer[..count]) {
++                    let mut remote = probe
++                        .remote
++                        .lock()
++                        .map_err(|_| io::Error::other("remote state lock"))?;
++                    if let Some(current) = remote.as_mut().filter(|remote| remote.id == entity) {
++                        current.motion.push(Instant::now(), snapshot);
++                    }
++                }
++            }
++            Err(error)
++                if matches!(
++                    error.kind(),
++                    io::ErrorKind::WouldBlock
++                        | io::ErrorKind::TimedOut
++                        | io::ErrorKind::Interrupted
++                ) => {}
++            Err(_) => std::thread::sleep(Duration::from_millis(5)),
++        }
++    }
++}
++
++fn wait_for_trigger() {
++    let Some(probe) = PROBE.get() else { return };
++    while probe.state.load(Acquire) == WAITING {
++        // SAFETY: Win32 writes the foreground process ID into the supplied stack buffer.
++        let pressed = unsafe {
++            let mut pid = 0;
++            GetWindowThreadProcessId(GetForegroundWindow(), &mut pid);
++            pid == GetCurrentProcessId() && GetAsyncKeyState(i32::from(VK_F7)) < 0
++        };
++        if pressed {
++            probe.armed.store(true, Release);
++            emit("replica_armed", [0; 5]);
++            return;
++        }
++        std::thread::sleep(Duration::from_millis(25));
++    }
++}
++
++pub(super) fn on_population_tick(model: u32) {
++    let Some(probe) = PROBE.get() else { return };
++    match probe.state.load(Acquire) {
++        WAITING => probe.try_create(model),
++        _ if probe.frame_updates => {}
++        PRESENT if probe.network => probe.sync_remote(),
++        PRESENT => probe.try_move(),
++        MOVED => probe.try_remove(),
++        _ => {}
++    }
++}
++
++pub(super) fn on_scene_tick() {
++    let Some(probe) = PROBE.get().filter(|probe| probe.frame_updates) else {
++        return;
++    };
++    probe.place_session_entry();
++    let state = probe.state.load(Acquire);
++    if !matches!(state, PRESENT | MOVED) {
++        return;
++    }
++    let Some(clock) = read::<u32>(probe.base + WORLD_CLOCK) else {
++        return;
++    };
++    let previous = probe.last_tick.load(Relaxed);
++    let interval = if probe.network { 25 } else { 65 };
++    if clock.wrapping_sub(previous) < interval
++        || probe
++            .last_tick
++            .compare_exchange(previous, clock, AcqRel, Relaxed)
++            .is_err()
++    {
++        return;
++    }
++    if previous == 0 {
++        emit("replica_frame_tick", [u64::from(clock), 0, 0, 0, 0]);
++    }
++    if probe.network {
++        probe.sync_remote();
++    } else if probe.visual {
++        probe.hold_for_camera(state, clock);
++    }
++}
++
++pub(super) fn on_release(ped: usize) {
++    if let Some(probe) = PROBE.get() {
++        if ped != 0 && probe.ped.load(Relaxed) == ped {
++            probe.state.store(REMOVING, Release);
++            emit("replica_release", [ped as u64, 0, 0, 0, 0]);
++        }
++    }
++}
++
++pub(super) fn on_free(ped: usize) {
++    if let Some(probe) = PROBE.get() {
++        if ped != 0 && probe.ped.compare_exchange(ped, 0, AcqRel, Relaxed).is_ok() {
++            probe
++                .state
++                .store(if probe.network { WAITING } else { FINISHED }, Release);
++            emit("replica_free", [ped as u64, 0, 0, 0, 0]);
++        }
++    }
++}
++
++impl Probe {
++    fn place_session_entry(&self) {
++        if self.free_world && !super::free_world_ready() {
++            return;
++        }
++        let Ok(mut entry) = self.entry.try_lock() else {
++            return;
++        };
++        let Some(SessionEntry::Pending(target)) = *entry else {
++            return;
++        };
++        let Some(checkpoint) = self.checkpoint else {
++            return;
++        };
++        let Some(ped) = read::<usize>(self.base + LOCAL_PED) else {
++            return;
++        };
++        let Some(Pose(before)) = ped_pose(ped) else {
++            return;
++        };
++        let current = [before[12], before[13], before[14]];
++        if distance(checkpoint, current) > 5.0 || read::<usize>(self.base + LOCAL_PED) != Some(ped)
++        {
++            return;
++        }
++        let [x, y, z] = target;
++        self.set_position(ped, Position([x, y, z, 1.0]));
++        let Some(Pose(after)) = ped_pose(ped) else {
++            *entry = Some(SessionEntry::Failed);
++            return;
++        };
++        let observed = [after[12], after[13], after[14]];
++        if distance(target, observed) > 0.25 {
++            *entry = Some(SessionEntry::Failed);
++            emit(
++                "server_entry_failed",
++                [
++                    observed[0].to_bits().into(),
++                    observed[1].to_bits().into(),
++                    observed[2].to_bits().into(),
++                    0,
++                    0,
++                ],
++            );
++            return;
++        }
++        *entry = Some(SessionEntry::Placed);
++        emit(
++            "server_entry_placed",
++            [
++                observed[0].to_bits().into(),
++                observed[1].to_bits().into(),
++                observed[2].to_bits().into(),
++                0,
++                0,
++            ],
++        );
++    }
++
++    fn remote_snapshot(&self) -> Option<(u32, Snapshot)> {
++        let remote = self.remote.try_lock().ok()?;
++        let entity = remote.as_ref().filter(|entity| entity.appearance == 0)?;
++        Some((entity.id, entity.motion.sample(Instant::now())?))
++    }
++
++    fn try_create(&self, population_model: u32) {
++        if !self.checkpoint_entered.load(Acquire) || !self.armed.load(Acquire) {
++            return;
++        }
++        let Some(clock) = read::<u32>(self.base + WORLD_CLOCK).filter(|clock| *clock != 0) else {
++            return;
++        };
++        let Some(pose) = local_pose(self.base) else {
++            return;
++        };
++        if !(self.network && self.checkpoint.is_some()) {
++            // A diagnostic run without a verified checkpoint must wait for activity.
++            let [x, y] = [pose.0[12], pose.0[13]];
++            let [start_x, start_y] = *self.activity_origin.get_or_init(|| [x, y]);
++            let _ = self.first_clock.compare_exchange(0, clock, Relaxed, Relaxed);
++            if clock.wrapping_sub(self.first_clock.load(Relaxed)) < 8_000
++                || (x - start_x).hypot(y - start_y) < 1.0
++            {
++                return;
++            }
++        }
++        let (entity, pose) = if self.network {
++            let Some((entity, remote)) = self.remote_snapshot() else {
++                return;
++            };
++            let mut basis = pose.0;
++            let origin = [basis[12], basis[13], basis[14]];
++            if distance(origin, remote.xyz) > REPLICA_ENTER_DISTANCE {
++                return;
++            }
++            let (sine, cosine) = remote.heading.sin_cos();
++            basis[0] = cosine;
++            basis[1] = -sine;
++            basis[4] = sine;
++            basis[5] = cosine;
++            basis[12..15].copy_from_slice(&remote.xyz);
++            (entity, Pose(basis))
++        } else {
++            let Some(pose) = placement(pose, self.visual) else {
++                return;
++            };
++            (0, pose)
++        };
++        let model = if self.visual || self.network {
++            let index = match self.local_model_index.get() {
++                Some(index) => *index,
++                None => {
++                    let Some(index) = local_model_index(self.base) else {
++                        return;
++                    };
++                    let _ = self.local_model_index.set(index);
++                    index
++                }
++            };
++            (population_model & !MODEL_INDEX_MASK) | index
++        } else {
++            population_model
++        };
++
++        // SAFETY: this callback runs on a native population-create edge in the verified image.
++        let resident: extern "system" fn(u32) -> u8 =
++            unsafe { transmute(self.base + MODEL_RESIDENT) };
++        if resident(model) == 0
++            || self
++                .state
++                .compare_exchange(WAITING, CREATING, AcqRel, Relaxed)
++                .is_err()
++        {
++            return;
++        }
++        pose_event("replica_create_requested", 0, &pose, model);
++        // SAFETY: native signatures and layout follow the verified request constructor and caller.
++        let init: extern "system" fn(*mut Request, *const u32, *const Pose) =
++            unsafe { transmute(self.base + INIT_REQUEST) };
++        let create: extern "system" fn(*mut Request) -> usize =
++            unsafe { transmute(self.base + CREATE) };
++        let mut request = Request([0; 0x170]);
++        init(&mut request, &model, &pose);
++        // The title uses these values for an explicitly spawned character.
++        request.0[0..2].copy_from_slice(&1u16.to_le_bytes());
++        request.0[4..8].copy_from_slice(&7u32.to_le_bytes());
++        // The title's factory prepares the model's default outfit for request type 0x22.
++        request.0[8] = if self.visual || self.network { 0x22 } else { 6 };
++        request.0[0x60] = 1;
++        request.0[0x64] = 1;
++        request.0[0x69] = 1;
++        if self.visual || self.network {
++            // The native explicit-spawn request built at 0x4c0ca3d sets both fields.
++            request.0[0x61] = 1;
++            request.0[0x6d] = 1;
++        }
++        let ped = create(&mut request);
++        self.finish_request(&mut request);
++        let Some(tag) = slot_tag(self.base, ped) else {
++            emit(
++                "replica_create_rejected",
++                [ped as u64, model as u64, 0, 0, 0],
++            );
++            self.state.store(FINISHED, Release);
++            return;
++        };
++        // SAFETY: the game's explicit spawn caller applies this appearance to its returned CPed.
++        let appearance: extern "system" fn(usize, u32, u32) =
++            unsafe { transmute(self.base + SET_DEFAULT_APPEARANCE) };
++        appearance(ped, 0, 0);
++        let handle = read::<u32>(ped + 0x9c).unwrap_or_default();
++        // SAFETY: lookup of the live entity's component, used to verify the spawn before continuing.
++        let component: extern "system" fn(u32) -> usize =
++            unsafe { transmute(self.base + GET_PHYSICS_COMPONENT) };
++        emit(
++            "replica_components",
++            [
++                ped as u64,
++                handle as u64,
++                component(handle) as u64,
++                read::<usize>(ped + 0x38).unwrap_or_default() as u64,
++                0,
++            ],
++        );
++        if self.visual {
++            let _ = self.visual_placement.set(pose);
++        }
++        self.tag.store(tag, Relaxed);
++        self.ped.store(ped, Relaxed);
++        self.rendered_entity.store(entity, Relaxed);
++        self.created_at.store(clock, Relaxed);
++        self.state.store(PRESENT, Release);
++        if let Some(actual) = ped_pose(ped) {
++            pose_event("replica_created", ped, &actual, tag);
++        }
++    }
++
++    fn finish_request(&self, request: &mut Request) {
++        let ptr = request.0.as_mut_ptr();
++        // SAFETY: these slots are aligned, initialized fields of the engine request.
++        let (ref_slot, owner) = unsafe {
++            (
++                ptr.add(0x130).cast::<usize>(),
++                ptr.add(0x110).cast::<usize>().read(),
++            )
++        };
++        // SAFETY: release the two owned references exactly as the native request caller does.
++        unsafe {
++            if ref_slot.read() != 0 {
++                let reset: extern "system" fn(usize, *mut usize) = transmute(self.base + RESET_REF);
++                reset(ref_slot.read(), ref_slot);
++                ref_slot.write(0);
++            }
++            if owner != 0 {
++                let table = (owner as *const usize).read();
++                let drop_owner: extern "system" fn(usize) =
++                    transmute(((table + 0x10) as *const usize).read());
++                drop_owner(owner);
++            }
++        }
++    }
++
++    fn try_move(&self) {
++        let Some(clock) = read::<u32>(self.base + WORLD_CLOCK) else {
++            return;
++        };
++        if clock.wrapping_sub(self.created_at.load(Relaxed)) < 6_000 {
++            return;
++        }
++        if self
++            .state
++            .compare_exchange(PRESENT, MOVING, AcqRel, Relaxed)
++            .is_err()
++        {
++            return;
++        }
++        let ped = self.ped.load(Relaxed);
++        let tag = self.tag.load(Relaxed);
++        if slot_tag(self.base, ped) == Some(tag) {
++            if let Some(before) = ped_pose(ped) {
++                let [x, y] = [before.0[0], before.0[1]];
++                let length = x.hypot(y);
++                if (0.9..=1.1).contains(&length) {
++                    let to = Position([
++                        before.0[12] + 2.0 * x / length,
++                        before.0[13] + 2.0 * y / length,
++                        before.0[14],
++                        1.0,
++                    ]);
++                    pose_event("replica_move_before", ped, &before, tag);
++                    self.set_position(ped, to);
++                    if let Some(after) = ped_pose(ped) {
++                        pose_event("replica_move_after", ped, &after, tag);
++                    }
++                }
++            }
++        }
++        let _ = self.state.compare_exchange(MOVING, MOVED, AcqRel, Relaxed);
++    }
++
++    fn hold_for_camera(&self, state: usize, clock: u32) {
++        let elapsed = clock.wrapping_sub(self.created_at.load(Relaxed));
++        if elapsed >= 3_000 && !self.compared_components.swap(true, AcqRel) {
++            self.compare_components();
++        }
++        if state == MOVED && elapsed >= 26_000 {
++            self.try_remove();
++            return;
++        }
++        let Some(anchor) = self.visual_placement.get() else {
++            return;
++        };
++        if self
++            .state
++            .compare_exchange(state, MOVING, AcqRel, Relaxed)
++            .is_err()
++        {
++            return;
++        }
++        let ped = self.ped.load(Relaxed);
++        let tag = self.tag.load(Relaxed);
++        let mut next = state;
++        if slot_tag(self.base, ped) == Some(tag) {
++            if let Some(before) = ped_pose(ped) {
++                let should_move = state == MOVED || elapsed >= 10_000;
++                let distance = if should_move { 2.0 } else { 0.0 };
++                let to = Position([
++                    anchor.0[12] + distance * anchor.0[0],
++                    anchor.0[13] + distance * anchor.0[1],
++                    anchor.0[14],
++                    1.0,
++                ]);
++                let error = (before.0[12] - to.0[0]).hypot(before.0[13] - to.0[1]);
++                let transitioning = should_move && state == PRESENT;
++                if transitioning {
++                    pose_event("replica_move_before", ped, &before, tag);
++                }
++                if error > 0.09 {
++                    self.set_position(ped, to);
++                }
++                if transitioning {
++                    if let Some(after) = ped_pose(ped) {
++                        pose_event("replica_move_after", ped, &after, tag);
++                    }
++                    next = MOVED;
++                }
++            }
++        }
++        let _ = self.state.compare_exchange(MOVING, next, AcqRel, Relaxed);
++    }
++
++    fn compare_components(&self) {
++        // The CPed component table uses a row per slot and 0xffff for absent components.
++        let Some(stride) =
++            read::<u32>(self.base + 0x0abb_eecc).filter(|stride| (1..=192).contains(stride))
++        else {
++            return;
++        };
++        let Some(map) = read::<usize>(self.base + 0x0abb_eed8) else {
++            return;
++        };
++        let Some(local) = read::<usize>(self.base + LOCAL_PED) else {
++            return;
++        };
++        let replica = self.ped.load(Acquire);
++        for (ped, stage, detail) in [
++            (local, "replica_compare_local", "replica_appearance_local"),
++            (
++                replica,
++                "replica_compare_remote",
++                "replica_appearance_remote",
++            ),
++        ] {
++            let Some(handle) =
++                read::<u32>(ped + 0x9c).filter(|handle| handle & 0x3e0000 == 0x60000)
++            else {
++                continue;
++            };
++            let mut flags = [0u64; 3];
++            for component in 0..stride as usize {
++                let at = (handle as usize & 0x1ffff) * stride as usize + component;
++                if read::<u16>(map + at * 2).is_some_and(|slot| slot != 0xffff) {
++                    flags[component / 64] |= 1u64 << (component % 64);
++                }
++            }
++            emit(
++                stage,
++                [ped as u64, handle.into(), flags[0], flags[1], flags[2]],
++            );
++            // SAFETY: the getter is called with the current handle of an occupied CPed.
++            let lookup: extern "system" fn(u32) -> usize =
++                unsafe { transmute(self.base + 0x04e2_9d60) };
++            let appearance = lookup(handle);
++            emit(
++                detail,
++                [
++                    ped as u64,
++                    appearance as u64,
++                    read::<u64>(appearance + 0x78).unwrap_or_default(),
++                    read::<u32>(ped + 0x34).unwrap_or_default().into(),
++                    read::<u32>(ped + 0xb0).unwrap_or_default().into(),
++                ],
++            );
++        }
++    }
++
++    fn sync_remote(&self) {
++        // The reliable channel owns the entity even when movement samples are stale.
++        let snapshot = {
++            let Ok(remote) = self.remote.try_lock() else {
++                return;
++            };
++            remote
++                .as_ref()
++                .filter(|entity| entity.id == self.rendered_entity.load(Relaxed))
++                .map(|entity| entity.motion.sample(Instant::now()))
++        };
++        if matches!(snapshot, Some(None)) {
++            return;
++        }
++        if self
++            .state
++            .compare_exchange(PRESENT, MOVING, AcqRel, Relaxed)
++            .is_err()
++        {
++            return;
++        }
++        let ped = self.ped.load(Relaxed);
++        let tag = self.tag.load(Relaxed);
++        if slot_tag(self.base, ped) != Some(tag) {
++            let _ = self
++                .state
++                .compare_exchange(MOVING, WAITING, AcqRel, Relaxed);
++            return;
++        }
++        if let Some(snapshot) = snapshot
++            .flatten()
++            .filter(|snapshot| self.replica_in_range(ped, *snapshot))
++        {
++            self.apply_snapshot(ped, snapshot);
++            let _ = self
++                .state
++                .compare_exchange(MOVING, PRESENT, AcqRel, Relaxed);
++        } else if self
++            .state
++            .compare_exchange(MOVING, REMOVING, AcqRel, Relaxed)
++            .is_ok()
++        {
++            self.request_removal(ped);
++        }
++    }
++
++    fn replica_in_range(&self, ped: usize, snapshot: Snapshot) -> bool {
++        let position = |pose: Pose| [pose.0[12], pose.0[13], pose.0[14]];
++        let far_from_player = local_pose(self.base)
++            .is_some_and(|pose| distance(position(pose), snapshot.xyz) > REPLICA_LEAVE_DISTANCE);
++        let too_far_to_move = ped_pose(ped)
++            .is_some_and(|pose| distance(position(pose), snapshot.xyz) > REPLICA_ENTER_DISTANCE);
++        if far_from_player || too_far_to_move {
++            emit(
++                "replica_left_area",
++                [ped as u64, snapshot.sequence.into(), 0, 0, 0],
++            );
++            return false;
++        }
++        true
++    }
++
++    fn apply_snapshot(&self, ped: usize, snapshot: Snapshot) {
++        let Some(before) = ped_pose(ped) else { return };
++        let location = [before.0[12], before.0[13], before.0[14]];
++        let separation = distance(location, snapshot.xyz);
++        let heading = before.0[4].atan2(before.0[5]);
++        let turn = angle_difference(heading, snapshot.heading).abs();
++        if separation > REPLICA_ENTER_DISTANCE || (separation < 0.035 && turn < 0.045) {
++            return;
++        }
++
++        if turn >= 0.045 && self.frame_updates {
++            // The transform setter reads the same sector-packed matrix stored by CPed.
++            let mut packed = before;
++            let (sine, cosine) = snapshot.heading.sin_cos();
++            packed.0[0..3].copy_from_slice(&[cosine, -sine, 0.0]);
++            packed.0[4..7].copy_from_slice(&[sine, cosine, 0.0]);
++            packed.0[8..11].copy_from_slice(&[0.0, 0.0, 1.0]);
++            let [x, y, z] = snapshot.xyz;
++            let sector_x = (x / 32.0).trunc() as i16;
++            let sector_y = (y / 32.0).trunc() as i16;
++            packed.0[12..15].copy_from_slice(&[
++                x - 32.0 * f32::from(sector_x),
++                y - 32.0 * f32::from(sector_y),
++                z,
++            ]);
++            packed.0[15] =
++                f32::from_bits(u32::from(sector_x as u16) | (u32::from(sector_y as u16) << 16));
++            // SAFETY: the call site at 0x0049c057 verifies the setter's ABI and matrix layout.
++            let set: extern "system" fn(usize, *const Pose, u8, u8, u8) =
++                unsafe { transmute(self.base + SET_TRANSFORM) };
++            set(ped, &packed, 1, 1, 0);
++        } else if separation >= 0.035 {
++            let [x, y, z] = snapshot.xyz;
++            self.set_position(ped, Position([x, y, z, 1.0]));
++        } else {
++            return;
++        }
++
++        if let Some(after) = ped_pose(ped) {
++            pose_event("replica_remote_position", ped, &after, snapshot.sequence);
++            let actual = after.0[4].atan2(after.0[5]);
++            emit(
++                "replica_sync_error",
++                [
++                    ped as u64,
++                    distance([after.0[12], after.0[13], after.0[14]], snapshot.xyz)
++                        .to_bits()
++                        .into(),
++                    angle_difference(snapshot.heading, actual)
++                        .abs()
++                        .to_bits()
++                        .into(),
++                    actual.to_bits().into(),
++                    snapshot.sequence.into(),
++                ],
++            );
++        }
++    }
++
++    fn set_position(&self, ped: usize, position: Position) {
++        // SAFETY: the aligned vector and flags follow the verified native call sites.
++        let set_position: extern "system" fn(usize, *const Position, u8, u8, u8) =
++            unsafe { transmute(self.base + SET_WORLD_POSITION) };
++        set_position(ped, &position, 1, 1, 0);
++    }
++
++    fn try_remove(&self) {
++        let Some(clock) = read::<u32>(self.base + WORLD_CLOCK) else {
++            return;
++        };
++        if clock.wrapping_sub(self.created_at.load(Relaxed)) < 18_000 {
++            return;
++        }
++        if self
++            .state
++            .compare_exchange(MOVED, REMOVING, AcqRel, Relaxed)
++            .is_err()
++        {
++            return;
++        }
++        let ped = self.ped.load(Relaxed);
++        if slot_tag(self.base, ped) != Some(self.tag.load(Relaxed)) {
++            emit("replica_identity_lost", [ped as u64, 0, 0, 0, 0]);
++            self.state.store(FINISHED, Release);
++            return;
++        }
++        if let Some(pose) = ped_pose(ped) {
++            pose_event(
++                "replica_position_at_remove",
++                ped,
++                &pose,
++                self.tag.load(Relaxed),
++            );
++        }
++        self.request_removal(ped);
++    }
++
++    fn request_removal(&self, ped: usize) {
++        // SAFETY: this is the engine's deferred removal API, on a game population thread.
++        let remove: extern "system" fn(usize, u32) -> u8 =
++            unsafe { transmute(self.base + REQUEST_REMOVE) };
++        emit("replica_remove_requested", [ped as u64, 0, 0, 0, 0]);
++        let _ = remove(ped, 0);
++    }
++}

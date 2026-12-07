@@ -1,0 +1,10 @@
+/tools-src/
+/multiplayer-native/runs/
+/target/
+/tests/__pycache__/
+*.exe
+*.dll
+*.rpf
+*.xvd
+*.pdb
+*.log

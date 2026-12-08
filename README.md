@@ -27,7 +27,7 @@ The script checks out Darner revision `8758f2b32103ee0ffb894b66861fc922b7794788`
 Close any running Darner instances. Set the two paths to your own installation and start the host:
 
 ```powershell
-$gameRoot = 'D:\Games\GTA-VI'
+$gameRoot = 'D:\Games\game6'
 $profileRoot = 'D:\Darner\profile'
 pwsh -NoProfile -File .\multiplayer-native\Start-CharacterTrace.ps1 -GameRoot $gameRoot -ProfileRoot $profileRoot -Visible -FreeWorld -HostLocal -WorldSeconds 0
 ```
@@ -35,7 +35,7 @@ pwsh -NoProfile -File .\multiplayer-native\Start-CharacterTrace.ps1 -GameRoot $g
 Once your character appears, open a second PowerShell window in the repository root and join using the same paths:
 
 ```powershell
-$gameRoot = 'D:\Games\GTA-VI'
+$gameRoot = 'D:\Games\game6'
 $profileRoot = 'D:\Darner\profile'
 pwsh -NoProfile -File .\multiplayer-native\Start-CharacterTrace.ps1 -GameRoot $gameRoot -ProfileRoot $profileRoot -Visible -FreeWorld -LoopbackPort 36623 -WorldSeconds 0
 ```

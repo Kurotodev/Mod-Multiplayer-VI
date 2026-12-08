@@ -1,6 +1,6 @@
 # Mod-Multiplayer-VI
 
-An open-source free-roam multiplayer prototype for GTA VI running in Darner. Two local clients can enter the map without loading a story save. The host validates spawn positions, assigns entity IDs, and distributes spawn, removal, position, and heading updates. Players interact inside the game.
+An open-source free-roam multiplayer prototype for GAME 6 running in Darner. Two local clients can enter the map without loading a story save. The host validates spawn positions, assigns entity IDs, and distributes spawn, removal, position, and heading updates. Players interact inside the game.
 
 **Current support: two clients on one machine. Internet hosting and sessions with three or more players require code changes.** See [Public hosting and larger sessions](#public-hosting-and-larger-sessions).
 
